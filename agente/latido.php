@@ -18,9 +18,9 @@
  * actualiza a sí mismo (una vez por servidor) y después cada pieza con actualizar.php (ya el nuevo); cada resultado se
  * avisa a la central. Nunca se actualiza sola: solo lo que pidió Joe, el cliente o la casilla «actualizar sola».
  */
-const AGENTE_VER = '1.3.5';   // 1.3.5: el respaldo de Chat y Robot salta las copias viejas (*.bak*, *.respaldo*); una de root ilegible frenaba la actualización · 1.3.4: al actualizar el CRM reinicia su API de SHALOM si cambió su código (--pieza shalom la reinicia sola) · 1.3.3: sin root basta el permiso de reiniciar ese servicio · 1.3.0: también Chat, Robot y el propio agente (fase 7) · 1.3.1: carpetas de trabajo vuelven a su dueño tras un sudo · 1.3.2: el servicio es el que corre servidor.js/server.js (no causa-fichas)
+const AGENTE_VER = '1.4.0';   // 1.4.0: deja en el robot la clave de IA (embeddings) que le da la central, en datos/.rodobot/embeddings.json · 1.3.5: el respaldo de Chat y Robot salta las copias viejas (*.bak*, *.respaldo*); una de root ilegible frenaba la actualización · 1.3.4: al actualizar el CRM reinicia su API de SHALOM si cambió su código (--pieza shalom la reinicia sola) · 1.3.3: sin root basta el permiso de reiniciar ese servicio · 1.3.0: también Chat, Robot y el propio agente (fase 7) · 1.3.1: carpetas de trabajo vuelven a su dueño tras un sudo · 1.3.2: el servicio es el que corre servidor.js/server.js (no causa-fichas)
 // Lo que sabe hacer este agente: la central solo le pide eso (los agentes viejos solo saben el CRM).
-const AGENTE_SABE = ['piezas', 'agente', 'chat', 'robot'];
+const AGENTE_SABE = ['piezas', 'agente', 'chat', 'robot', 'claves'];
 
 $verbose = in_array('-v', $argv ?? [], true);
 $base = __DIR__;
@@ -156,6 +156,59 @@ function latir(string $nombre, array $c): array
     return [$codigo, is_array($r) ? $r : [], $cuerpo, (string) $resp];
 }
 
+/**
+ * Claves de IA (14-nov-2026): la central le entrega a ESTA hija su clave de embeddings (la propia o la compartida). Se deja en
+ * <robot>/datos/.rodobot/embeddings.json y el robot la relee solo (sin reiniciar). Si la central ya no tiene clave, se quita el archivo
+ * (solo si lo puso un agente: lleva «origen»). Una central vieja no manda «claves»: no se toca nada. Nunca falla el latido por esto.
+ */
+function aplicarClaves(string $nombre, array $c, array $r, bool $verbose): void
+{
+    if (! isset($r['claves']) || ! is_array($r['claves'])) {
+        return;
+    }
+    $robot = rtrim((string) ($c['robot'] ?? ''), '/');
+    if ($robot === '' || ! is_dir($robot . '/datos')) {
+        return;
+    }
+    $dir = $robot . '/datos/.rodobot';
+    $arch = $dir . '/embeddings.json';
+    $e = $r['claves']['embeddings'] ?? null;
+    if (is_array($e) && ! empty($e['clave']) && ! empty($e['proveedor'])) {
+        $json = json_encode(['proveedor' => (string) $e['proveedor'], 'modelo' => (string) ($e['modelo'] ?? ''), 'clave' => (string) $e['clave'],
+            'origen' => (string) ($e['origen'] ?? 'central')], JSON_UNESCAPED_SLASHES) . "\n";
+        if (is_file($arch) && @file_get_contents($arch) === $json) {
+            return;   // ya está igual
+        }
+        if (! is_dir($dir) && ! @mkdir($dir, 0750, true)) {
+            fwrite(STDERR, "[$nombre] claves: no pude crear $dir\n");
+            return;
+        }
+        $tmp = $arch . '.tmp';
+        if (@file_put_contents($tmp, $json) === false) {
+            fwrite(STDERR, "[$nombre] claves: no pude escribir en $dir (permisos)\n");
+            return;
+        }
+        @chmod($tmp, 0640);
+        if (function_exists('posix_geteuid') && posix_geteuid() === 0) {   // como root: el archivo queda del mismo dueño que la carpeta
+            @chown($tmp, (int) @fileowner($dir));
+            @chgrp($tmp, (int) @filegroup($dir));
+        }
+        if (! @rename($tmp, $arch)) {
+            @unlink($tmp);
+            fwrite(STDERR, "[$nombre] claves: no pude dejar $arch\n");
+            return;
+        }
+        if ($verbose) {
+            echo "[$nombre] clave de IA ({$e['proveedor']}, " . ($e['origen'] ?? 'central') . ") dejada en el robot\n";
+        }
+    } elseif (is_file($arch)) {
+        $j = json_decode((string) @file_get_contents($arch), true);
+        if (is_array($j) && ! empty($j['origen']) && @unlink($arch) && $verbose) {
+            echo "[$nombre] la central ya no tiene clave de IA: se quitó la del robot\n";
+        }
+    }
+}
+
 /** Corre actualizar.php para una pieza y le avisa a la central cómo terminó. Devuelve true si salió bien. */
 function actualizarPieza(string $nombre, array $c, string $pieza, string $desde, bool $verbose): bool
 {
@@ -201,6 +254,7 @@ foreach ($archivos as $f) {
     if ($verbose) {
         echo "[$nombre] OK · {$r['color']} · {$r['mensaje']}  (Agente " . AGENTE_VER . " · CRM {$cuerpo['crm']} · Chat {$cuerpo['chat']} · Robot {$cuerpo['robot']})\n";
     }
+    aplicarClaves($nombre, $c, $r, $verbose);
     // Actualizar A PEDIDO (Joe desde la central, el cliente desde su CRM o la casilla «actualizar sola»).
     // Central nueva: «piezas_actualizar» = [agente, crm, robot, chat]. Central vieja: «actualizar» = solo el CRM.
     $piezas = isset($r['piezas_actualizar']) && is_array($r['piezas_actualizar']) ? array_values(array_intersect(['agente', 'crm', 'robot', 'chat'], $r['piezas_actualizar']))
