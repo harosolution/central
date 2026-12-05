@@ -19,7 +19,7 @@
  * Chat y Robot se reinician con systemctl: el agente corre como root (instalador de una línea) o con `sudo -n`.
  * Prueba del «vuelve solo»: HARO_ACTUALIZAR_FALLAR_EN=salud php actualizar.php <hija> --pieza chat
  */
-const AGENTE_VER = '1.4.1';
+const AGENTE_VER = '1.4.2';
 const LLAVE_PUBLICA = 'b8f6c1675fe4fbe201e4d9b8dab96e97403409184336884484356e4853ea710a';
 // Archivos que trae el paquete del CRM pero son de la hija (si ya existen, no se pisan).
 const CONSERVAR = [
@@ -654,8 +654,10 @@ sh('bash -c ' . escapeshellarg('set -o pipefail; mysqldump --single-transaction 
 if ($rc !== 0 || filesize($dump) < 1000) {
     fin('No se pudo respaldar la base. No se tocó nada.');
 }
+// 1.4.2: la copia ya no lleva .git (el historial, 370 MB) ni el entorno de Python de SHALOM (190 MB): la actualización no los toca,
+// así que no hacen falta para volver atrás. La copia baja de ~490 MB a ~100 MB.
 $codigo = "$base/respaldos/$hija-$ts-codigo.tgz";
-sh('tar czf ' . escapeshellarg($codigo) . ' -C ' . escapeshellarg($crm) . ' --exclude=./writable --exclude=./public/uploads --exclude=./public/img --exclude=./uploaded_images --exclude=./public/data --exclude="*.bak*" .', $rc);
+sh('tar czf ' . escapeshellarg($codigo) . ' -C ' . escapeshellarg($crm) . ' --exclude=./.git --exclude=./shalom-integracion/.venv --exclude=./writable --exclude=./public/uploads --exclude=./public/img --exclude=./uploaded_images --exclude=./public/data --exclude="*.bak*" .', $rc);
 if ($rc > 1) {   // 1 = «archivo cambió mientras se leía»: aceptable
     fin('No se pudo respaldar el código. No se tocó nada.');
 }
