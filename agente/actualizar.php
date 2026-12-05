@@ -19,7 +19,7 @@
  * Chat y Robot se reinician con systemctl: el agente corre como root (instalador de una línea) o con `sudo -n`.
  * Prueba del «vuelve solo»: HARO_ACTUALIZAR_FALLAR_EN=salud php actualizar.php <hija> --pieza chat
  */
-const AGENTE_VER = '1.4.0';
+const AGENTE_VER = '1.4.1';
 const LLAVE_PUBLICA = 'b8f6c1675fe4fbe201e4d9b8dab96e97403409184336884484356e4853ea710a';
 // Archivos que trae el paquete del CRM pero son de la hija (si ya existen, no se pisan).
 const CONSERVAR = [
@@ -140,6 +140,46 @@ function bajar(string $pieza, string $ver): string
     }
     say(sprintf('Paquete OK: %.1f MB, sha256 y firma de la madre comprobados.', filesize($paq) / 1048576));
     return $paq;
+}
+
+/**
+ * 1.4.1 (4-dic-2026, VITAWEB): cada actualización del CRM dejaba una copia del código de ~0,5 GB y nunca se borraba ninguna.
+ * En un mes fueron 74 copias (34 GB): el disco se llenó, la actualización falló a mitad y el CRM quedó con 403.
+ * Quedan las 3 copias de código más nuevas de la hija, las 3 de cada otra pieza y los 15 respaldos de base más nuevos.
+ */
+function podarRespaldos(string $hija): void
+{
+    global $base;
+    $h = preg_quote($hija, '#');
+    $grupos = [
+        ['#^' . $h . '-\d{8}_\d{6}-codigo\.tgz$#', 3],
+        ['#^' . $h . '-\d{8}_\d{6}-base\.sql\.gz$#', 15],
+        ['#^' . $h . '-chat-\d{8}_\d{6}\.tgz$#', 3],
+        ['#^' . $h . '-robot-\d{8}_\d{6}\.tgz$#', 3],
+        ['#^' . $h . '-conector-\d{8}_\d{6}\.tgz$#', 3],
+    ];
+    $todos = glob("$base/respaldos/$hija-*") ?: [];
+    $libres = 0;
+    foreach ($grupos as [$re, $quedan]) {
+        $suyos = array_values(array_filter($todos, static fn ($f) => is_file($f) && preg_match($re, basename($f))));
+        usort($suyos, static fn ($a, $b) => filemtime($b) <=> filemtime($a));
+        foreach (array_slice($suyos, $quedan) as $v) {
+            $t = (int) @filesize($v);
+            if (@unlink($v)) { $libres += $t; }
+        }
+    }
+    if ($libres > 50 * 1048576) {
+        say(sprintf('Respaldos viejos borrados: %.1f GB liberados (quedan los más nuevos).', $libres / 1073741824));
+    }
+}
+
+/** No se empieza una actualización sin sitio para el respaldo y la copia: llenar el disco a mitad deja la tienda caída. */
+function exigirEspacio(string $carpeta, float $gb): void
+{
+    $libre = @disk_free_space($carpeta);
+    if ($libre !== false && $libre < $gb * 1073741824) {
+        fin(sprintf('No hay espacio en disco: quedan %.1f GB libres en %s y hacen falta %.1f GB. No se tocó nada.', $libre / 1073741824, $carpeta, $gb));
+    }
 }
 
 /** Quedan los 2 paquetes más nuevos de cada pieza. */
@@ -439,6 +479,8 @@ if ($pieza === 'chat' || $pieza === 'robot') {
     // Respaldo del código (sin datos, sesión ni node_modules)
     @mkdir("$base/respaldos", 0700, true);
     $ts = date('Ymd_His');
+    podarRespaldos($hija);
+    exigirEspacio($base, 1.0);
     $resp = "$base/respaldos/$hija-$pieza-$ts.tgz";
     $ex = '';
     foreach (array_merge(PROPIO[$pieza], ['node_modules', 'vendor-causa/node_modules']) as $p) { $ex .= ' --exclude=' . escapeshellarg("./$p"); }
@@ -593,7 +635,10 @@ if ($seco) {
     fin("ENSAYO: paquete $ver comprobado y aplicable" . ($shSvc !== '' ? " (su API de SHALOM, $shSvc, " . ($shAndando ? 'se reinicia si el paquete cambia su código' : 'está apagada: no se toca') . ')' : '') . '. No se tocó nada.', 0);
 }
 
-// 4) Respaldos (base + código)
+// 4) Respaldos (base + código). 1.4.1: primero se borran los viejos y se comprueba que haya sitio.
+podarRespaldos($hija);
+exigirEspacio($base, 2.0);
+exigirEspacio($crm, 2.0);
 @mkdir("$base/respaldos", 0700, true);
 $ts = date('Ymd_His');
 $env = (string) file_get_contents("$crm/.env");
@@ -620,7 +665,12 @@ say('Respaldos: ' . basename($dump) . ' y ' . basename($codigo));
 $volver = function (string $motivo, ?callable $despues = null) use ($codigo, $crm, $devolverDueno): void {
     say("Algo falló ($motivo): devuelvo el código anterior…");
     sh('rm -rf ' . escapeshellarg("$crm/vendor"));
-    sh('tar xzf ' . escapeshellarg($codigo) . ' -C ' . escapeshellarg($crm), $rc);
+    // 1.4.1: --overwrite escribe DENTRO de cada archivo que ya existe (no lo borra y lo crea de nuevo), así conserva su grupo.
+    // Sin eso, en una hija sin sudo los archivos volvían con el grupo del usuario y Apache respondía 403 (VITAWEB, 4-dic-2026).
+    sh('tar xzf ' . escapeshellarg($codigo) . ' --overwrite -C ' . escapeshellarg($crm), $rc);
+    if (! esRoot()) {
+        sh('chmod -R o+rX ' . escapeshellarg("$crm/vendor"));   // vendor sí se crea de nuevo: son librerías públicas
+    }
     $devolverDueno();
     if ($despues !== null) {
         $despues();
