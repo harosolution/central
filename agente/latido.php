@@ -18,9 +18,9 @@
  * actualiza a sí mismo (una vez por servidor) y después cada pieza con actualizar.php (ya el nuevo); cada resultado se
  * avisa a la central. Nunca se actualiza sola: solo lo que pidió Joe, el cliente o la casilla «actualizar sola».
  */
-const AGENTE_VER = '1.4.2';   // 1.4.2: la copia del código ya no lleva .git ni el entorno de Python de SHALOM (490 MB → ~100 MB) · 1.4.1: poda los respaldos viejos, no empieza sin espacio en disco y revierte sin perder permisos · 1.4.0: deja en el robot la clave de IA (embeddings) que le da la central, en datos/.rodobot/embeddings.json · 1.3.5: el respaldo de Chat y Robot salta las copias viejas (*.bak*, *.respaldo*); una de root ilegible frenaba la actualización · 1.3.4: al actualizar el CRM reinicia su API de SHALOM si cambió su código (--pieza shalom la reinicia sola) · 1.3.3: sin root basta el permiso de reiniciar ese servicio · 1.3.0: también Chat, Robot y el propio agente (fase 7) · 1.3.1: carpetas de trabajo vuelven a su dueño tras un sudo · 1.3.2: el servicio es el que corre servidor.js/server.js (no causa-fichas)
+const AGENTE_VER = '1.5.0';   // 1.5.0: en cada latido corre «php spark moto:tarea» en el CRM (alta automática en el servicio central de motorizados y reintentos de su cola), como el dueño de su carpeta writable · 1.4.2: la copia del código ya no lleva .git ni el entorno de Python de SHALOM (490 MB → ~100 MB) · 1.4.1: poda los respaldos viejos, no empieza sin espacio en disco y revierte sin perder permisos · 1.4.0: deja en el robot la clave de IA (embeddings) que le da la central, en datos/.rodobot/embeddings.json · 1.3.5: el respaldo de Chat y Robot salta las copias viejas (*.bak*, *.respaldo*); una de root ilegible frenaba la actualización · 1.3.4: al actualizar el CRM reinicia su API de SHALOM si cambió su código (--pieza shalom la reinicia sola) · 1.3.3: sin root basta el permiso de reiniciar ese servicio · 1.3.0: también Chat, Robot y el propio agente (fase 7) · 1.3.1: carpetas de trabajo vuelven a su dueño tras un sudo · 1.3.2: el servicio es el que corre servidor.js/server.js (no causa-fichas)
 // Lo que sabe hacer este agente: la central solo le pide eso (los agentes viejos solo saben el CRM).
-const AGENTE_SABE = ['piezas', 'agente', 'chat', 'robot', 'claves'];
+const AGENTE_SABE = ['piezas', 'agente', 'chat', 'robot', 'claves', 'moto'];
 
 $verbose = in_array('-v', $argv ?? [], true);
 $base = __DIR__;
@@ -209,6 +209,46 @@ function aplicarClaves(string $nombre, array $c, array $r, bool $verbose): void
     }
 }
 
+/**
+ * Motorizados (14-dic-2026, Rodo: «necesito que sea uniforme para migrarlo a todas las tiendas»). En cada latido, en el CRM de esta
+ * hija: «php spark moto:tarea». La primera vez la tienda se da de alta sola en el servicio central de motorizados con la llave que
+ * ya tiene con la central (central.token de su .env) y queda encendida y con avisos, como TECNOVA y MIOX; después solo reintenta lo
+ * que no salió de su cola (los mensajes ya salen en el acto). Corre como el dueño de la carpeta writable del CRM (el mismo usuario
+ * del sitio), para no dejar archivos de root. CRM sin el comando (anterior a la 2.42.12): no hace nada. Nunca falla el latido.
+ */
+function tareaMoto(string $nombre, array $c, bool $verbose): void
+{
+    $crm = rtrim((string) ($c['crm'] ?? ''), '/');
+    if ($crm === '' || ! is_file("$crm/spark") || ! is_file("$crm/app/Commands/MotoTarea.php") || ! function_exists('posix_getpwuid')) {
+        return;
+    }
+    $dueno = (string) (@posix_getpwuid((int) @fileowner("$crm/writable"))['name'] ?? '');
+    $yo = (string) (@posix_getpwuid(posix_geteuid())['name'] ?? '');
+    if ($dueno === '' || ! preg_match('/^[a-z_][a-z0-9_-]*$/', $dueno)) {
+        return;
+    }
+    $php = escapeshellarg(PHP_BINARY ?: 'php');
+    if ($dueno === $yo) {
+        $como = $php;
+    } elseif (posix_geteuid() === 0) {
+        $como = 'runuser -u ' . escapeshellarg($dueno) . ' -- ' . $php;
+    } else {
+        $como = 'sudo -n -u ' . escapeshellarg($dueno) . ' ' . $php;
+    }
+    exec('cd ' . escapeshellarg($crm) . ' && timeout 120 ' . $como . ' spark moto:tarea 2>&1', $o, $rc);
+    $linea = '';
+    foreach ($o as $l) {
+        if (strpos($l, 'moto:tarea') !== false) {
+            $linea = trim(preg_replace('/\e\[[0-9;]*m/', '', $l));
+        }
+    }
+    if ($rc !== 0 || $linea === '') {
+        fwrite(STDERR, "[$nombre] moto:tarea no corrió (código $rc" . ($dueno !== $yo && posix_geteuid() !== 0 ? ", sin permiso para correr como $dueno" : '') . ")\n");
+    } elseif ($verbose) {
+        echo "[$nombre] $linea\n";
+    }
+}
+
 /** Corre actualizar.php para una pieza y le avisa a la central cómo terminó. Devuelve true si salió bien. */
 function actualizarPieza(string $nombre, array $c, string $pieza, string $desde, bool $verbose): bool
 {
@@ -249,12 +289,14 @@ foreach ($archivos as $f) {
     if ($codigo !== 200 || empty($r['ok'])) {
         $errores++;
         fwrite(STDERR, "[$nombre] fallo HTTP $codigo: " . substr($resp, 0, 200) . "\n");
+        tareaMoto($nombre, $c, $verbose);   // la cola de motorizados no depende de la central
         continue;
     }
     if ($verbose) {
         echo "[$nombre] OK · {$r['color']} · {$r['mensaje']}  (Agente " . AGENTE_VER . " · CRM {$cuerpo['crm']} · Chat {$cuerpo['chat']} · Robot {$cuerpo['robot']})\n";
     }
     aplicarClaves($nombre, $c, $r, $verbose);
+    tareaMoto($nombre, $c, $verbose);
     // Actualizar A PEDIDO (Joe desde la central, el cliente desde su CRM o la casilla «actualizar sola»).
     // Central nueva: «piezas_actualizar» = [agente, crm, robot, chat]. Central vieja: «actualizar» = solo el CRM.
     $piezas = isset($r['piezas_actualizar']) && is_array($r['piezas_actualizar']) ? array_values(array_intersect(['agente', 'crm', 'robot', 'chat'], $r['piezas_actualizar']))
